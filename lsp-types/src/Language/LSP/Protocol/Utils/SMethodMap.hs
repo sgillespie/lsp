@@ -1,6 +1,5 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE MagicHash #-}
 
 module Language.LSP.Protocol.Utils.SMethodMap (
   SMethodMap,
@@ -12,59 +11,50 @@ module Language.LSP.Protocol.Utils.SMethodMap (
   map,
 ) where
 
-import Data.IntMap (IntMap)
-import Data.IntMap.Strict qualified as IntMap
+import Data.Dependent.Map (DMap)
+import qualified Data.Dependent.Map as DMap
 import Data.Kind (Type)
-import Data.Map (Map)
-import Data.Map.Strict qualified as Map
-import GHC.Exts (Any, Int (..), dataToTag#)
-import Unsafe.Coerce (unsafeCoerce)
 import Prelude hiding (lookup, map)
 
-import GHC.TypeLits (symbolVal)
 import Language.LSP.Protocol.Message (Method (..), SMethod (..))
 
--- This type exists to avoid a dependency on 'dependent-map'. It is less
--- safe (since we use 'unsafeCoerce') but much simpler and hence easier to include.
+-- Previously, this type was a much simpler alternative to a full dependent map. However,
+-- it lacked `foldrWithKey`, which will be needed to merge static registrations into 
+-- `ServerCapabilities`. For this reason, I have *temporarily* changed this to use a full
+-- dependent map. This may not be desirable for the HLS team, so be sure to revisit this later.
 
 -- | A specialized alternative to a full dependent map for use with 'SMethod'.
 data SMethodMap (v :: Method f t -> Type)
-  = -- This works by using an 'IntMap' indexed by constructor tag for the majority
-    -- of 'SMethod's, which have no parameters, and hence can only appear once as keys
-    -- in the map. We do not attempt to be truly dependent here, and instead exploit
-    -- 'usafeCoerce' to go to and from 'v Any'.
-    -- The sole exception is 'SCustomMethod', for which we keep a separate map from
-    -- its 'Text' parameter
-    SMethodMap !(IntMap (v Any)) !(Map String (v Any))
-
-toIx :: SMethod a -> Int
-toIx k = I# (dataToTag# k)
+  = SMethodMap !(DMap SMethod v)
 
 singleton :: SMethod a -> v a -> SMethodMap v
-singleton (SMethod_CustomMethod t) v = SMethodMap mempty (Map.singleton (symbolVal t) (unsafeCoerce v))
-singleton k v = SMethodMap (IntMap.singleton (toIx k) (unsafeCoerce v)) mempty
+singleton k v = SMethodMap (DMap.singleton k v)
 
 insert :: SMethod a -> v a -> SMethodMap v -> SMethodMap v
-insert (SMethod_CustomMethod t) v (SMethodMap xs ys) = SMethodMap xs (Map.insert (symbolVal t) (unsafeCoerce v) ys)
-insert k v (SMethodMap xs ys) = SMethodMap (IntMap.insert (toIx k) (unsafeCoerce v) xs) ys
+insert k v (SMethodMap dmap) = SMethodMap (DMap.insert k v dmap)
 
-delete :: SMethod a -> SMethodMap v -> SMethodMap v
-delete (SMethod_CustomMethod t) (SMethodMap xs ys) = SMethodMap xs (Map.delete (symbolVal t) ys)
-delete k (SMethodMap xs ys) = SMethodMap (IntMap.delete (toIx k) xs) ys
+delete ::
+  forall f t (a :: Method f t) (v :: Method f t -> Type).
+  SMethod a ->
+  SMethodMap v ->
+  SMethodMap v
+delete k (SMethodMap dmap) = SMethodMap (DMap.delete k dmap)
 
-member :: SMethod a -> SMethodMap v -> Bool
-member (SMethod_CustomMethod t) (SMethodMap _ ys) = Map.member (symbolVal t) ys
-member k (SMethodMap xs _) = IntMap.member (toIx k) xs
+member ::
+  forall f t (a :: Method f t) (v :: Method f t -> Type).
+  SMethod a ->
+  SMethodMap v ->
+  Bool
+member k (SMethodMap dmap) = DMap.member k dmap
 
 lookup :: SMethod a -> SMethodMap v -> Maybe (v a)
-lookup (SMethod_CustomMethod t) (SMethodMap _ ys) = unsafeCoerce (Map.lookup (symbolVal t) ys)
-lookup k (SMethodMap xs _) = unsafeCoerce (IntMap.lookup (toIx k) xs)
+lookup k (SMethodMap dmap) = DMap.lookup k dmap
 
 map :: (forall a. u a -> v a) -> SMethodMap u -> SMethodMap v
-map f (SMethodMap xs ys) = SMethodMap (IntMap.map f xs) (Map.map f ys)
+map f (SMethodMap dmap) = SMethodMap (DMap.map f dmap)
 
 instance Semigroup (SMethodMap v) where
-  SMethodMap xs ys <> SMethodMap xs' ys' = SMethodMap (xs <> xs') (ys <> ys')
+  SMethodMap xs <> SMethodMap ys = SMethodMap (xs <> ys)
 
 instance Monoid (SMethodMap v) where
-  mempty = SMethodMap mempty mempty
+  mempty = SMethodMap mempty

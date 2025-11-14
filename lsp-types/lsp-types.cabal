@@ -68,6 +68,7 @@ library
     , containers                     >=0.6 && < 0.8
     , data-default                   >=0.7 && < 0.9
     , deepseq                        >=1.4   && <1.6
+    , dependent-map
     , Diff                           >=0.4   && <1.1
     , dlist                          ^>=1.0
     , hashable                       >=1.4 && <1.6
