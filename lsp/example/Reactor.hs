@@ -91,7 +91,7 @@ run = flip E.catches handlers $ do
         , configSection = "demo"
         , doInitialize = \env _ -> forkIO (reactor stderrLogger rin) >> pure (Right env)
         , -- Handlers log to both the client and stderr
-          staticHandlers = \_caps -> lspHandlers dualLogger rin
+          staticRegistrations = \_caps -> lspHandlers dualLogger rin
         , interpretHandler = \env -> Iso (runLspT env) liftIO
         , options = lspOptions
         }
@@ -177,145 +177,218 @@ reactor logger inp = do
 {- | Check if we have a handler, and if we create a haskell-lsp handler to pass it as
  input into the reactor
 -}
-lspHandlers :: (m ~ LspM Config) => L.LogAction m (WithSeverity T.Text) -> TChan ReactorInput -> Handlers m
+lspHandlers :: 
+  (m ~ LspM Config) => 
+  L.LogAction m (WithSeverity T.Text) ->
+  TChan ReactorInput ->
+  StaticRegistrations m
 lspHandlers logger rin = mapHandlers goReq goNot (handle logger)
  where
-  goReq :: forall (a :: LSP.Method LSP.ClientToServer LSP.Request). Handler (LspM Config) a -> Handler (LspM Config) a
+  goReq :: 
+    forall (a :: LSP.Method LSP.ClientToServer LSP.Request). 
+    Handler (LspM Config) a ->
+    Handler (LspM Config) a
   goReq f = \msg k -> do
     env <- getLspEnv
     liftIO $ atomically $ writeTChan rin $ ReactorAction (runLspT env $ f msg k)
 
-  goNot :: forall (a :: LSP.Method LSP.ClientToServer LSP.Notification). Handler (LspM Config) a -> Handler (LspM Config) a
+  goNot :: 
+    forall (a :: LSP.Method LSP.ClientToServer LSP.Notification).
+    Handler (LspM Config) a ->
+    Handler (LspM Config) a
   goNot f = \msg -> do
     env <- getLspEnv
     liftIO $ atomically $ writeTChan rin $ ReactorAction (runLspT env $ f msg)
 
 -- | Where the actual logic resides for handling requests and notifications.
-handle :: (m ~ LspM Config) => L.LogAction m (WithSeverity T.Text) -> Handlers m
+handle :: 
+  (m ~ LspM Config) =>
+  L.LogAction m (WithSeverity T.Text) ->
+  StaticRegistrations m
 handle logger =
   mconcat
-    [ notificationHandler LSP.SMethod_Initialized $ \_msg -> do
-        logger <& "Processing the Initialized notification" `WithSeverity` Info
+    [ notificationRegistration
+        LSP.SMethod_Initialized 
+        ( \_msg -> do
+            logger <& "Processing the Initialized notification" `WithSeverity` Info
 
-        -- We're initialized! Lets send a showMessageRequest now
-        let params =
-              LSP.ShowMessageRequestParams
-                LSP.MessageType_Warning
-                "What's your favourite language extension?"
-                (Just [LSP.MessageActionItem "Rank2Types", LSP.MessageActionItem "NPlusKPatterns"])
+            -- We're initialized! Lets send a showMessageRequest now
+            let params =
+                  LSP.ShowMessageRequestParams
+                    LSP.MessageType_Warning
+                    "What's your favourite language extension?"
+                    (Just [LSP.MessageActionItem "Rank2Types", LSP.MessageActionItem "NPlusKPatterns"])
 
-        void $ sendRequest LSP.SMethod_WindowShowMessageRequest params $ \res ->
-          case res of
-            Left e -> logger <& ("Got an error: " <> T.pack (show e)) `WithSeverity` Error
-            Right _ -> do
-              sendNotification LSP.SMethod_WindowShowMessage (LSP.ShowMessageParams LSP.MessageType_Info "Excellent choice")
+            void $ sendRequest LSP.SMethod_WindowShowMessageRequest params $ \res ->
+              case res of
+                Left e -> logger <& ("Got an error: " <> T.pack (show e)) `WithSeverity` Error
+                Right _ -> do
+                  sendNotification LSP.SMethod_WindowShowMessage (LSP.ShowMessageParams LSP.MessageType_Info "Excellent choice")
 
-              -- We can dynamically register a capability once the user accepts it
-              sendNotification LSP.SMethod_WindowShowMessage (LSP.ShowMessageParams LSP.MessageType_Info "Turning on code lenses dynamically")
+                  -- We can dynamically register a capability once the user accepts it
+                  sendNotification LSP.SMethod_WindowShowMessage (LSP.ShowMessageParams LSP.MessageType_Info "Turning on code lenses dynamically")
 
-              let regOpts = LSP.CodeLensRegistrationOptions (LSP.InR LSP.Null) Nothing (Just False)
+                  let regOpts = LSP.CodeLensRegistrationOptions (LSP.InR LSP.Null) Nothing (Just False)
 
-              void
-                $ registerCapability
-                  mempty
-                  LSP.SMethod_TextDocumentCodeLens
-                  regOpts
-                $ \_req responder -> do
-                  logger <& "Processing a textDocument/codeLens request" `WithSeverity` Info
-                  let cmd = LSP.Command "Say hello" "lsp-hello-command" Nothing
-                      rsp = [LSP.CodeLens (LSP.mkRange 0 0 0 100) (Just cmd) Nothing]
-                  responder (Right $ LSP.InL rsp)
-    , notificationHandler LSP.SMethod_TextDocumentDidOpen $ \msg -> do
-        let doc = msg ^. LSP.params . LSP.textDocument . LSP.uri
-            fileName = LSP.uriToFilePath doc
-        logger <& ("Processing DidOpenTextDocument for: " <> T.pack (show fileName)) `WithSeverity` Info
-        sendDiagnostics (LSP.toNormalizedUri doc) (Just 0)
-    , notificationHandler LSP.SMethod_WorkspaceDidChangeConfiguration $ \msg -> do
-        cfg <- getConfig
-        logger L.<& ("Configuration changed: " <> T.pack (show (msg, cfg))) `WithSeverity` Info
-        sendNotification LSP.SMethod_WindowShowMessage $
-          LSP.ShowMessageParams LSP.MessageType_Info $
-            "Wibble factor set to " <> T.pack (show (wibbleFactor cfg))
-    , notificationHandler LSP.SMethod_TextDocumentDidChange $ \msg -> do
-        let doc =
-              msg
-                ^. LSP.params
-                  . LSP.textDocument
-                  . LSP.uri
-                  . to LSP.toNormalizedUri
-        logger <& ("Processing DidChangeTextDocument for: " <> T.pack (show doc)) `WithSeverity` Info
-        mdoc <- getVirtualFile doc
-        case mdoc of
-          Just (VirtualFile _version str _ _) -> do
-            logger <& ("Found the virtual file: " <> T.pack (show str)) `WithSeverity` Info
-          Nothing -> do
-            logger <& ("Didn't find anything in the VFS for: " <> T.pack (show doc)) `WithSeverity` Info
-    , notificationHandler LSP.SMethod_TextDocumentDidSave $ \msg -> do
-        let doc = msg ^. LSP.params . LSP.textDocument . LSP.uri
-            fileName = LSP.uriToFilePath doc
-        logger <& ("Processing DidSaveTextDocument  for: " <> T.pack (show fileName)) `WithSeverity` Info
-        sendDiagnostics (LSP.toNormalizedUri doc) Nothing
-    , requestHandler LSP.SMethod_TextDocumentRename $ \req responder -> do
-        logger <& "Processing a textDocument/rename request" `WithSeverity` Info
-        let params = req ^. LSP.params
-            LSP.Position l c = params ^. LSP.position
-            newName = params ^. LSP.newName
-        vdoc <- getVersionedTextDoc (params ^. LSP.textDocument)
-        -- Replace some text at the position with what the user entered
-        let edit = LSP.InL $ LSP.TextEdit (LSP.mkRange l c l (c + fromIntegral (T.length newName))) newName
-            tde = LSP.TextDocumentEdit (LSP._versionedTextDocumentIdentifier # vdoc) [edit]
-            -- "documentChanges" field is preferred over "changes"
-            rsp = LSP.WorkspaceEdit Nothing (Just [LSP.InL tde]) Nothing
-        responder (Right $ LSP.InL rsp)
-    , requestHandler LSP.SMethod_TextDocumentHover $ \req responder -> do
-        logger <& "Processing a textDocument/hover request" `WithSeverity` Info
-        let LSP.HoverParams _doc pos _workDone = req ^. LSP.params
-            LSP.Position _l _c' = pos
-            rsp = LSP.Hover ms (Just range)
-            ms = LSP.InL $ LSP.mkMarkdown "Your type info here!"
-            range = LSP.Range pos pos
-        responder (Right $ LSP.InL rsp)
-    , requestHandler LSP.SMethod_TextDocumentDocumentSymbol $ \req responder -> do
-        logger <& "Processing a textDocument/documentSymbol request" `WithSeverity` Info
-        let LSP.DocumentSymbolParams _ _ doc = req ^. LSP.params
-            loc = LSP.Location (doc ^. LSP.uri) (LSP.Range (LSP.Position 0 0) (LSP.Position 0 0))
-            rsp = [LSP.SymbolInformation "lsp-hello" LSP.SymbolKind_Function Nothing Nothing Nothing loc]
-        responder (Right $ LSP.InL rsp)
-    , requestHandler LSP.SMethod_TextDocumentCodeAction $ \req responder -> do
-        logger <& "Processing a textDocument/codeAction request" `WithSeverity` Info
-        let params = req ^. LSP.params
-            doc = params ^. LSP.textDocument
-            diags = params ^. LSP.context . LSP.diagnostics
-            -- makeCommand only generates commands for diagnostics whose source is us
-            makeCommand d
-              | (LSP.Range s _) <- d ^. LSP.range
-              , (Just "lsp-hello") <- d ^. LSP.source =
-                  let
-                    title = "Apply LSP hello command:" <> head (T.lines $ d ^. LSP.message)
-                    -- NOTE: the cmd needs to be registered via the InitializeResponse message. See lspOptions above
-                    cmd = "lsp-hello-command"
-                    -- need 'file' and 'start_pos'
-                    args =
-                      [ J.object [("file", J.object [("textDocument", J.toJSON doc)])]
-                      , J.object [("start_pos", J.object [("position", J.toJSON s)])]
-                      ]
-                    cmdparams = Just args
-                   in
-                    [LSP.Command title cmd cmdparams]
-            makeCommand _ = []
-            rsp = map LSP.InL $ concatMap makeCommand diags
-        responder (Right $ LSP.InL rsp)
-    , requestHandler LSP.SMethod_WorkspaceExecuteCommand $ \req responder -> do
-        logger <& "Processing a workspace/executeCommand request" `WithSeverity` Info
-        let params = req ^. LSP.params
-            margs = params ^. LSP.arguments
+                  void
+                    $ registerCapability
+                      mempty
+                      LSP.SMethod_TextDocumentCodeLens
+                      regOpts
+                    $ \_req responder -> do
+                      logger <& "Processing a textDocument/codeLens request" `WithSeverity` Info
+                      let cmd = LSP.Command "Say hello" "lsp-hello-command" Nothing
+                          rsp = [LSP.CodeLens (LSP.mkRange 0 0 0 100) (Just cmd) Nothing]
+                      responder (Right $ LSP.InL rsp)
+        )
+        undefined
+    , notificationRegistration
+        LSP.SMethod_TextDocumentDidOpen
+        ( \msg -> do
+          let doc = msg ^. LSP.params . LSP.textDocument . LSP.uri
+              fileName = LSP.uriToFilePath doc
+          logger <& ("Processing DidOpenTextDocument for: " <> T.pack (show fileName)) `WithSeverity` Info
+          sendDiagnostics (LSP.toNormalizedUri doc) (Just 0)
+        )
+        (LSP.InL syncOptions)
+    , notificationRegistration 
+        LSP.SMethod_WorkspaceDidChangeConfiguration
+        ( \msg -> do
+            cfg <- getConfig
+            logger L.<& ("Configuration changed: " <> T.pack (show (msg, cfg))) `WithSeverity` Info
+            sendNotification LSP.SMethod_WindowShowMessage $
+              LSP.ShowMessageParams LSP.MessageType_Info $
+                "Wibble factor set to " <> T.pack (show (wibbleFactor cfg))
+        )
+        undefined
+    , notificationRegistration
+        LSP.SMethod_TextDocumentDidChange
+        ( \msg -> do
+            let doc =
+                  msg
+                    ^. LSP.params
+                      . LSP.textDocument
+                      . LSP.uri
+                      . to LSP.toNormalizedUri
+            logger <& ("Processing DidChangeTextDocument for: " <> T.pack (show doc)) `WithSeverity` Info
+            mdoc <- getVirtualFile doc
+            case mdoc of
+              Just (VirtualFile _version str _ _) -> do
+                logger <& ("Found the virtual file: " <> T.pack (show str)) `WithSeverity` Info
+              Nothing -> do
+                logger <& ("Didn't find anything in the VFS for: " <> T.pack (show doc)) `WithSeverity` Info
+        )
+        (LSP.InL syncOptions)
+    , notificationRegistration
+        LSP.SMethod_TextDocumentDidSave 
+        ( \msg -> do
+            let doc = msg ^. LSP.params . LSP.textDocument . LSP.uri
+                fileName = LSP.uriToFilePath doc
+            logger <& ("Processing DidSaveTextDocument  for: " <> T.pack (show fileName)) `WithSeverity` Info
+            sendDiagnostics (LSP.toNormalizedUri doc) Nothing
+        )
+        (LSP.InL syncOptions) 
+    , requestRegistration
+        LSP.SMethod_TextDocumentRename
+        ( \req responder -> do
+            logger <& "Processing a textDocument/rename request" `WithSeverity` Info
+            let params = req ^. LSP.params
+                LSP.Position l c = params ^. LSP.position
+                newName = params ^. LSP.newName
+            vdoc <- getVersionedTextDoc (params ^. LSP.textDocument)
+            -- Replace some text at the position with what the user entered
+            let edit = LSP.InL $ LSP.TextEdit (LSP.mkRange l c l (c + fromIntegral (T.length newName))) newName
+                tde = LSP.TextDocumentEdit (LSP._versionedTextDocumentIdentifier # vdoc) [edit]
+                -- "documentChanges" field is preferred over "changes"
+                rsp = LSP.WorkspaceEdit Nothing (Just [LSP.InL tde]) Nothing
+            responder (Right $ LSP.InL rsp)
+        )
+        ( LSP.InR $
+            LSP.RenameOptions
+              { _workDoneProgress = Just False
+              , _prepareProvider = Just False
+              }
+        )
+    , requestRegistration
+        LSP.SMethod_TextDocumentHover
+        ( \req responder -> do
+            logger <& "Processing a textDocument/hover request" `WithSeverity` Info
+            let LSP.HoverParams _doc pos _workDone = req ^. LSP.params
+                LSP.Position _l _c' = pos
+                rsp = LSP.Hover ms (Just range)
+                ms = LSP.InL $ LSP.mkMarkdown "Your type info here!"
+                range = LSP.Range pos pos
+            responder (Right $ LSP.InL rsp)
+        )
+        ( LSP.InR $
+            LSP.HoverOptions { _workDoneProgress = Just False }
+        )
+    , requestRegistration
+        LSP.SMethod_TextDocumentDocumentSymbol
+        ( \req responder -> do
+          logger <& "Processing a textDocument/documentSymbol request" `WithSeverity` Info
+          let LSP.DocumentSymbolParams _ _ doc = req ^. LSP.params
+              loc = LSP.Location (doc ^. LSP.uri) (LSP.Range (LSP.Position 0 0) (LSP.Position 0 0))
+              rsp = [LSP.SymbolInformation "lsp-hello" LSP.SymbolKind_Function Nothing Nothing Nothing loc]
+          responder (Right $ LSP.InL rsp)
+        )
+        ( LSP.InR $
+            LSP.DocumentSymbolOptions
+              { _workDoneProgress = Just False
+              , _label = Nothing
+              }
+        )
+    , requestRegistration
+        LSP.SMethod_TextDocumentCodeAction
+        ( \req responder -> do
+            logger <& "Processing a textDocument/codeAction request" `WithSeverity` Info
+            let params = req ^. LSP.params
+                doc = params ^. LSP.textDocument
+                diags = params ^. LSP.context . LSP.diagnostics
+                -- makeCommand only generates commands for diagnostics whose source is us
+                makeCommand d
+                  | (LSP.Range s _) <- d ^. LSP.range
+                  , (Just "lsp-hello") <- d ^. LSP.source =
+                      let
+                        title = "Apply LSP hello command:" <> head (T.lines $ d ^. LSP.message)
+                        -- NOTE: the cmd needs to be registered via the InitializeResponse message. See lspOptions above
+                        cmd = "lsp-hello-command"
+                        -- need 'file' and 'start_pos'
+                        args =
+                          [ J.object [("file", J.object [("textDocument", J.toJSON doc)])]
+                          , J.object [("start_pos", J.object [("position", J.toJSON s)])]
+                          ]
+                        cmdparams = Just args
+                      in
+                        [LSP.Command title cmd cmdparams]
+                makeCommand _ = []
+                rsp = map LSP.InL $ concatMap makeCommand diags
+            responder (Right $ LSP.InL rsp)
+        )
+        ( LSP.InR $
+            LSP.CodeActionOptions
+              { _workDoneProgress = Just False
+              , _codeActionKinds = Nothing
+              , _resolveProvider = Just False
+              }
+        )
+    , requestRegistration
+        LSP.SMethod_WorkspaceExecuteCommand
+        ( \req responder -> do
+            logger <& "Processing a workspace/executeCommand request" `WithSeverity` Info
+            let params = req ^. LSP.params
+                margs = params ^. LSP.arguments
 
-        logger <& ("The arguments are: " <> T.pack (show margs)) `WithSeverity` Debug
-        responder (Right $ LSP.InL (J.Object mempty)) -- respond to the request
-        void $ withProgress "Executing some long running command" (req ^. LSP.params . LSP.workDoneToken) Cancellable $ \update ->
-          forM [(0 :: LSP.UInt) .. 10] $ \i -> do
-            update (ProgressAmount (Just (i * 10)) (Just "Doing stuff"))
-            liftIO $ threadDelay (1 * 1000000)
+            logger <& ("The arguments are: " <> T.pack (show margs)) `WithSeverity` Debug
+            responder (Right $ LSP.InL (J.Object mempty)) -- respond to the request
+            void $ withProgress "Executing some long running command" (req ^. LSP.params . LSP.workDoneToken) Cancellable $ \update ->
+              forM [(0 :: LSP.UInt) .. 10] $ \i -> do
+                update (ProgressAmount (Just (i * 10)) (Just "Doing stuff"))
+                liftIO $ threadDelay (1 * 1000000)
+        )
+        ( LSP.ExecuteCommandOptions
+            { _workDoneProgress = Just False
+            , _commands = ["lsp-hello-command"]
+            }
+        )
     ]
-
--- ---------------------------------------------------------------------

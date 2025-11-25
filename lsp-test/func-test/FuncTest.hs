@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ViewPatterns #-}
@@ -68,22 +69,27 @@ spec = do
               , defaultConfig = ()
               , configSection = "demo"
               , doInitialize = \env _req -> pure $ Right env
-              , staticHandlers = \_caps -> handlers
+              , staticRegistrations = \_caps -> handlers
               , interpretHandler = \env -> Iso (runLspT env) liftIO
               , options = defaultOptions
               }
 
-          handlers :: Handlers (LspM ())
+          handlers :: StaticRegistrations (LspM ())
           handlers =
-            requestHandler (SMethod_CustomMethod (Proxy @"something")) $ \_req resp -> void $ forkIO $ do
-              withProgress "Doing something" Nothing NotCancellable $ \updater -> do
-                liftIO $ waitBarrier startBarrier
-                updater $ ProgressAmount (Just 25) (Just "step1")
-                liftIO $ waitBarrier b1
-                updater $ ProgressAmount (Just 50) (Just "step2")
-                liftIO $ waitBarrier b2
-                updater $ ProgressAmount (Just 75) (Just "step3")
-                liftIO $ waitBarrier b3
+            requestRegistration 
+              (SMethod_CustomMethod (Proxy @"something")) 
+              ( \_req resp -> 
+                  void $ forkIO $ do
+                    withProgress "Doing something" Nothing NotCancellable $ \updater -> do
+                      liftIO $ waitBarrier startBarrier
+                      updater $ ProgressAmount (Just 25) (Just "step1")
+                      liftIO $ waitBarrier b1
+                      updater $ ProgressAmount (Just 50) (Just "step2")
+                      liftIO $ waitBarrier b2
+                      updater $ ProgressAmount (Just 75) (Just "step3")
+                      liftIO $ waitBarrier b3
+              )
+              undefined
 
       runSessionWithServer logger definition Test.defaultConfig Test.fullLatestClientCaps "." $ do
         Test.sendRequest (SMethod_CustomMethod (Proxy @"something")) J.Null
@@ -133,18 +139,23 @@ spec = do
               , defaultConfig = ()
               , configSection = "demo"
               , doInitialize = \env _req -> pure $ Right env
-              , staticHandlers = \_caps -> handlers
+              , staticRegistrations = \_caps -> handlers
               , interpretHandler = \env -> Iso (runLspT env) liftIO
               , options = defaultOptions
               }
 
-          handlers :: Handlers (LspM ())
+          handlers :: StaticRegistrations (LspM ())
           handlers =
-            requestHandler (SMethod_CustomMethod (Proxy @"something")) $ \_req resp -> void $ forkIO $ do
-              -- Doesn't matter what cancellability we set here!
-              withProgress "Doing something" Nothing NotCancellable $ \updater -> do
-                -- Wait around to be cancelled, set the MVar only if we are
-                liftIO $ threadDelay (5 * 1000000) `Control.Exception.catch` (\(e :: ProgressCancelledException) -> modifyMVar_ wasCancelled (\_ -> pure True))
+            requestRegistration 
+              (SMethod_CustomMethod (Proxy @"something")) 
+              ( \_req resp -> 
+                  void $ forkIO $ do
+                    -- Doesn't matter what cancellability we set here!
+                    withProgress "Doing something" Nothing NotCancellable $ \updater -> do
+                      -- Wait around to be cancelled, set the MVar only if we are
+                      liftIO $ threadDelay (5 * 1000000) `Control.Exception.catch` (\(e :: ProgressCancelledException) -> modifyMVar_ wasCancelled (\_ -> pure True))
+              )
+              undefined
 
       runSessionWithServer logger definition Test.defaultConfig Test.fullLatestClientCaps "." $ do
         Test.sendRequest (SMethod_CustomMethod (Proxy @"something")) J.Null
@@ -179,18 +190,23 @@ spec = do
               , defaultConfig = ()
               , configSection = "demo"
               , doInitialize = \env _req -> pure $ Right env
-              , staticHandlers = \_caps -> handlers killVar
+              , staticRegistrations = \_caps -> handlers killVar
               , interpretHandler = \env -> Iso (runLspT env) liftIO
               , options = defaultOptions
               }
 
-          handlers :: MVar () -> Handlers (LspM ())
+          handlers :: MVar () -> StaticRegistrations (LspM ())
           handlers killVar =
-            notificationHandler SMethod_Initialized $ \noti -> void $
-              forkIO $
-                withProgress "Doing something" Nothing NotCancellable $ \updater -> liftIO $ do
-                  takeMVar killVar
-                  Control.Exception.throwIO AsyncCancelled
+            notificationRegistration
+              SMethod_Initialized 
+              ( \noti -> 
+                  void $
+                    forkIO $
+                      withProgress "Doing something" Nothing NotCancellable $ \updater -> liftIO $ do
+                        takeMVar killVar
+                        Control.Exception.throwIO AsyncCancelled
+              )
+              undefined
 
       runSessionWithServer logger definition Test.defaultConfig Test.fullLatestClientCaps "." $ do
         -- First make sure that we get a $/progress begin notification
@@ -220,22 +236,30 @@ spec = do
               , defaultConfig = ()
               , configSection = "demo"
               , doInitialize = \env _req -> pure $ Right env
-              , staticHandlers = \_caps -> handlers
+              , staticRegistrations = \_caps -> handlers
               , interpretHandler = \env -> Iso (runLspT env) liftIO
               , options = defaultOptions{optSupportClientInitiatedProgress = True}
               }
 
-          handlers :: Handlers (LspM ())
+          handlers :: StaticRegistrations (LspM ())
           handlers =
-            requestHandler SMethod_TextDocumentCodeLens $ \req resp -> void $ forkIO $ do
-              withProgress "Doing something" (req ^. L.params . L.workDoneToken) NotCancellable $ \updater -> do
-                liftIO $ waitBarrier startBarrier
-                updater $ ProgressAmount (Just 25) (Just "step1")
-                liftIO $ waitBarrier b1
-                updater $ ProgressAmount (Just 50) (Just "step2")
-                liftIO $ waitBarrier b2
-                updater $ ProgressAmount (Just 75) (Just "step3")
-                liftIO $ waitBarrier b3
+            requestRegistration
+              SMethod_TextDocumentCodeLens 
+              ( \req resp -> void $ forkIO $ do
+                  withProgress "Doing something" (req ^. L.params . L.workDoneToken) NotCancellable $ \updater -> do
+                    liftIO $ waitBarrier startBarrier
+                    updater $ ProgressAmount (Just 25) (Just "step1")
+                    liftIO $ waitBarrier b1
+                    updater $ ProgressAmount (Just 50) (Just "step2")
+                    liftIO $ waitBarrier b2
+                    updater $ ProgressAmount (Just 75) (Just "step3")
+                    liftIO $ waitBarrier b3
+              )
+              ( CodeLensOptions
+                  { _workDoneProgress = Just True
+                  , _resolveProvider = Just False
+                  }
+              )
 
       runSessionWithServer logger definition Test.defaultConfig Test.fullLatestClientCaps "." $ do
         Test.sendRequest SMethod_TextDocumentCodeLens (CodeLensParams (Just $ ProgressToken $ InR "hello") Nothing (TextDocumentIdentifier $ Uri "."))
@@ -288,29 +312,37 @@ spec = do
               , defaultConfig = ()
               , configSection = "demo"
               , doInitialize = \env _req -> pure $ Right env
-              , staticHandlers = \_caps -> handlers
+              , staticRegistrations = \_caps -> handlers
               , interpretHandler = \env -> Iso (runLspT env) liftIO
               , options = defaultOptions
               }
 
-          handlers :: Handlers (LspM ())
+          handlers :: StaticRegistrations (LspM ())
           handlers =
             mconcat
-              [ notificationHandler SMethod_Initialized $ \noti -> do
-                  wfs <- fromJust <$> getWorkspaceFolders
-                  liftIO $ wfs `shouldContain` [wf0]
-              , notificationHandler SMethod_WorkspaceDidChangeWorkspaceFolders $ \noti -> do
-                  i <- liftIO $ modifyMVar countVar (\i -> pure (i + 1, i))
-                  wfs <- fromJust <$> getWorkspaceFolders
-                  liftIO $ case i of
-                    0 -> do
-                      wfs `shouldContain` [wf1]
-                      wfs `shouldContain` [wf0]
-                    1 -> do
-                      wfs `shouldNotContain` [wf1]
-                      wfs `shouldContain` [wf0]
-                      wfs `shouldContain` [wf2]
-                    _ -> error "Shouldn't be here"
+              [ notificationRegistration
+                  SMethod_Initialized 
+                  ( \noti -> do
+                      wfs <- fromJust <$> getWorkspaceFolders
+                      liftIO $ wfs `shouldContain` [wf0]
+                  )
+                  undefined
+                , notificationRegistration
+                    SMethod_WorkspaceDidChangeWorkspaceFolders 
+                    ( \noti -> do
+                        i <- liftIO $ modifyMVar countVar (\i -> pure (i + 1, i))
+                        wfs <- fromJust <$> getWorkspaceFolders
+                        liftIO $ case i of
+                          0 -> do
+                            wfs `shouldContain` [wf1]
+                            wfs `shouldContain` [wf0]
+                          1 -> do
+                            wfs `shouldNotContain` [wf1]
+                            wfs `shouldContain` [wf0]
+                            wfs `shouldContain` [wf2]
+                          _ -> error "Shouldn't be here"
+                    )
+                    undefined
               ]
 
       let config = Test.defaultConfig{Test.initialWorkspaceFolders = Just [wf0]}

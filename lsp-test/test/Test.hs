@@ -26,6 +26,7 @@ import System.Directory
 import System.FilePath
 import System.Timeout
 import Test.Hspec
+import Language.LSP.Server (defaultServerCapabilities)
 
 {-# ANN module ("HLint: ignore Reduce duplication" :: String) #-}
 {-# ANN module ("HLint: ignore Unnecessary hiding" :: String) #-}
@@ -39,7 +40,12 @@ main = hspec $ around withDummyServer $ do
        in session `shouldThrow` anySessionException
     it "initializeResponse" $ \(hin, hout) -> runSessionWithHandles hin hout def fullLatestClientCaps "." $ do
       rsp <- initializeResponse
-      liftIO $ rsp ^. L.result `shouldSatisfy` isRight
+
+      let caps = (^. L.capabilities) <$> rsp ^. L.result
+
+      liftIO $ do
+        rsp ^. L.result `shouldSatisfy` isRight
+        caps `shouldBe` Right defaultServerCapabilities 
 
     it "runSessionWithConfig" $ \(hin, hout) ->
       runSessionWithHandles hin hout def fullLatestClientCaps "." $ return ()

@@ -16,19 +16,27 @@ import System.Environment
 import System.Process hiding (env)
 import System.Time.Extra
 
-handlers :: Handlers (LspM ())
+handlers :: StaticRegistrations (LspM ())
 handlers =
   mconcat
-    [ requestHandler SMethod_TextDocumentHover $ \req responder -> do
-        let TRequestMessage _ _ _ (HoverParams _doc pos _workDone) = req
-            Position _l _c' = pos
-            rsp = Hover ms (Just range)
-            ms = InL $ mkMarkdown "Hello world"
-            range = Range pos pos
-        responder (Right $ InL rsp)
-    , requestHandler SMethod_TextDocumentDefinition $ \req responder -> do
-        let TRequestMessage _ _ _ (DefinitionParams (TextDocumentIdentifier doc) pos _ _) = req
-        responder (Right $ InL $ Definition $ InL $ Location doc $ Range pos pos)
+    [ requestRegistration
+        SMethod_TextDocumentHover 
+        ( \req responder -> do
+            let TRequestMessage _ _ _ (HoverParams _doc pos _workDone) = req
+                Position _l _c' = pos
+                rsp = Hover ms (Just range)
+                ms = InL $ mkMarkdown "Hello world"
+                range = Range pos pos
+            responder (Right $ InL rsp)
+        )
+        (InR $ HoverOptions { _workDoneProgress = Just False })
+    , requestRegistration 
+        SMethod_TextDocumentDefinition 
+        ( \req responder -> do
+            let TRequestMessage _ _ _ (DefinitionParams (TextDocumentIdentifier doc) pos _ _) = req
+            responder (Right $ InL $ Definition $ InL $ Location doc $ Range pos pos)
+        )
+        (InR $ DefinitionOptions{_workDoneProgress = Just False }) 
     ]
 
 server :: ServerDefinition ()
@@ -39,7 +47,7 @@ server =
     , defaultConfig = ()
     , configSection = "demo"
     , doInitialize = \env _req -> pure $ Right env
-    , staticHandlers = \_caps -> handlers
+    , staticRegistrations = \_caps -> handlers
     , interpretHandler = \env -> Iso (runLspT env) liftIO
     , options = defaultOptions
     }
