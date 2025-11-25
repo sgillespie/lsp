@@ -16,6 +16,13 @@ module Language.LSP.Server (
   Options (..),
   defaultOptions,
 
+  -- * Registration
+  StaticRegistrations (..),
+  StaticRegistration,
+  notificationRegistration,
+  requestRegistration,
+  defaultServerCapabilities,
+
   -- * LspT and LspM
   LspT (..),
   LspM,
@@ -69,3 +76,4 @@ module Language.LSP.Server (
 import Language.LSP.Server.Control
 import Language.LSP.Server.Core
 import Language.LSP.Server.Progress
+import Language.LSP.Server.Processing

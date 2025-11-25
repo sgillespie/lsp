@@ -167,7 +167,60 @@ instance Semigroup (Handlers config) where
 instance Monoid (Handlers config) where
   mempty = Handlers mempty mempty
 
-notificationHandler :: forall (m :: Method ClientToServer Notification) f. SMethod m -> Handler f m -> Handlers f
+-- | A (Handler, ServerCapability) pair
+data StaticRegistration f (t :: MessageKind) (m :: Method ClientToServer t) = StaticRegistration
+  { statHandler :: ClientMessageHandler f t m 
+  , statCapability :: ServerCapability m
+  }
+
+-- | A mapping from methods to the StaticRegistrations that should be used to handle
+-- responses and initialize the associated server capability
+data StaticRegistrations m = StaticRegistrations
+  { reqRegistrations :: !(SMethodMap (StaticRegistration m Request))
+  , notRegistrations :: !(SMethodMap (StaticRegistration m Notification))
+  }
+
+instance Semigroup (StaticRegistrations config) where
+  StaticRegistrations r1 n1 <> StaticRegistrations r2 n2 = 
+    StaticRegistrations (r1 <> r2) (n1 <> n2)
+instance Monoid (StaticRegistrations config) where
+  mempty = StaticRegistrations mempty mempty
+
+-- | Statically register a notification handler
+notificationRegistration :: 
+  forall (m :: Method ClientToServer Notification) f.
+  SMethod m ->
+  Handler f m ->
+  ServerCapability m ->
+  StaticRegistrations f 
+notificationRegistration method handler cap = 
+  StaticRegistrations mempty (SMethodMap.singleton method staticReg)
+  where
+    staticReg = StaticRegistration
+      { statHandler = ClientMessageHandler handler
+      , statCapability = cap
+      }
+
+-- | Statically register a request handler
+requestRegistration ::
+  forall (method :: Method ClientToServer Request) f.
+  SMethod method ->
+  Handler f method ->
+  ServerCapability method ->
+  StaticRegistrations f
+requestRegistration method handler cap =
+  StaticRegistrations (SMethodMap.singleton method staticReg) mempty
+  where
+    staticReg = StaticRegistration
+      { statHandler = ClientMessageHandler handler
+      , statCapability = cap
+      }
+
+notificationHandler :: 
+  forall (m :: Method ClientToServer Notification) f.
+  SMethod m ->
+  Handler f m ->
+  Handlers f
 notificationHandler m h = Handlers mempty (SMethodMap.singleton m (ClientMessageHandler h))
 
 requestHandler :: forall (m :: Method ClientToServer Request) f. SMethod m -> Handler f m -> Handlers f
@@ -189,18 +242,28 @@ data m <~> n = Iso
   , backward :: forall a. n a -> m a
   }
 
-transmuteHandlers :: (m <~> n) -> Handlers m -> Handlers n
+transmuteHandlers :: (m <~> n) -> StaticRegistrations m -> StaticRegistrations n
 transmuteHandlers nat = mapHandlers (\i m k -> forward nat (i m (backward nat . k))) (\i m -> forward nat (i m))
 
 mapHandlers ::
   (forall (a :: Method ClientToServer Request). Handler m a -> Handler n a) ->
   (forall (a :: Method ClientToServer Notification). Handler m a -> Handler n a) ->
-  Handlers m ->
-  Handlers n
-mapHandlers mapReq mapNot (Handlers reqs nots) = Handlers reqs' nots'
+  StaticRegistrations m ->
+  StaticRegistrations n
+mapHandlers mapReq mapNot (StaticRegistrations reqs nots) = StaticRegistrations reqs' nots'
  where
-  reqs' = SMethodMap.map (\(ClientMessageHandler i) -> ClientMessageHandler $ mapReq i) reqs
-  nots' = SMethodMap.map (\(ClientMessageHandler i) -> ClientMessageHandler $ mapNot i) nots
+  reqs' = 
+    SMethodMap.map
+      ( \(StaticRegistration (ClientMessageHandler handler) cap) -> 
+          StaticRegistration (ClientMessageHandler (mapReq handler)) cap
+      )
+      reqs
+  nots' =
+    SMethodMap.map 
+      ( \(StaticRegistration (ClientMessageHandler handler) cap) -> 
+          StaticRegistration (ClientMessageHandler (mapNot handler)) cap
+      )
+      nots
 
 -- | state used by the LSP dispatcher to manage the message loop
 data LanguageContextState config = LanguageContextState
@@ -376,7 +439,7 @@ data ServerDefinition config
   -- language server implementation the chance to create any processes or
   -- start new threads that may be necessary for the server lifecycle. It can
   -- also return an error in the initialization if necessary.
-  , staticHandlers :: ClientCapabilities -> Handlers m
+  , staticRegistrations :: ClientCapabilities -> StaticRegistrations m
   -- ^ Handlers for any methods you want to statically support.
   -- The handlers here cannot be unregistered during the server's lifetime
   -- and will be registered statically in the initialize request.

@@ -9,6 +9,7 @@ module Language.LSP.Protocol.Utils.SMethodMap (
   member,
   lookup,
   map,
+  foldrWithKey,
 ) where
 
 import Data.Dependent.Map (DMap)
@@ -52,6 +53,14 @@ lookup k (SMethodMap dmap) = DMap.lookup k dmap
 
 map :: (forall a. u a -> v a) -> SMethodMap u -> SMethodMap v
 map f (SMethodMap dmap) = SMethodMap (DMap.map f dmap)
+
+foldrWithKey ::
+  (forall a. SMethod a -> u a -> b -> b) ->
+  b ->
+  SMethodMap u ->
+  b
+foldrWithKey f a (SMethodMap dmap) = 
+  DMap.foldrWithKey f a dmap
 
 instance Semigroup (SMethodMap v) where
   SMethodMap xs <> SMethodMap ys = SMethodMap (xs <> ys)

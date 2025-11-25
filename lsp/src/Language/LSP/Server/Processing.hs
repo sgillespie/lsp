@@ -59,6 +59,8 @@ import Language.LSP.Protocol.Utils.SMethodMap qualified as SMethodMap
 import Language.LSP.Server.Core
 import Language.LSP.VFS as VFS
 import Prettyprinter
+import System.Exit
+import Language.LSP.Protocol.Capabilities (ServerCapability)
 
 data LspProcessingLog
   = VfsLog VfsLog
@@ -179,7 +181,7 @@ initializeRequestHandler logger ServerDefinition{..} vfs sendFunc waitSender req
     -- Call the 'duringInitialization' callback to let the server kick stuff up
     let env =
           LanguageContextEnv
-            handlers
+            (mkStaticHandlers handlers)
             configSection
             parseConfig
             configChanger
@@ -191,12 +193,26 @@ initializeRequestHandler logger ServerDefinition{..} vfs sendFunc waitSender req
             (optProgressUpdateDelay options)
             waitSender
         configChanger config = forward interpreter (onConfigChange config)
-        handlers = transmuteHandlers interpreter (staticHandlers clientCaps)
+        handlers = 
+          transmuteHandlers
+            interpreter
+            (staticRegistrations clientCaps)
         interpreter = interpretHandler initializationResult
     initializationResult <- ExceptT $ doInitialize env req
 
-    let serverCaps = inferServerCapabilities clientCaps options handlers
-    liftIO $ sendResp $ makeResponseMessage (req ^. L.id) (InitializeResult serverCaps (optServerInfo options))
+    let (StaticRegistrations reqs nots) = staticRegistrations clientCaps
+        folder k a b = mergeCapability k a b
+        serverCaps = 
+          SMethodMap.foldrWithKey 
+            folder
+            (SMethodMap.foldrWithKey folder defaultServerCapabilities reqs)
+            nots
+
+    liftIO $ 
+      sendResp $ 
+        makeResponseMessage 
+          (req ^. L.id) 
+          (InitializeResult serverCaps (optServerInfo options))
     pure env
  where
   makeResponseMessage rid result = TResponseMessage "2.0" (Just rid) (Right result)
@@ -209,212 +225,68 @@ initializeRequestHandler logger ServerDefinition{..} vfs sendFunc waitSender req
    where
     msg = T.pack $ unwords ["Error on initialize:", show e]
 
-{- | Infers the capabilities based on registered handlers, and sets the appropriate options.
- A provider should be set to Nothing if the server does not support it, unless it is a
- static option.
--}
-inferServerCapabilities :: ClientCapabilities -> Options -> Handlers m -> ServerCapabilities
-inferServerCapabilities _clientCaps o h =
+  mkStaticHandlers :: StaticRegistrations m -> Handlers m
+  mkStaticHandlers (StaticRegistrations reqRegs notRegs) = 
+    Handlers
+      (SMethodMap.map statHandler reqRegs)
+      (SMethodMap.map statHandler notRegs)
+
+defaultServerCapabilities :: ServerCapabilities
+defaultServerCapabilities =
   ServerCapabilities
-    { _textDocumentSync = sync
-    , _hoverProvider =
-        supported' SMethod_TextDocumentHover $
-          InR $
-            HoverOptions clientInitiatedProgress
-    , _completionProvider = completionProvider
-    , _inlayHintProvider = inlayProvider
-    , _declarationProvider =
-        supported' SMethod_TextDocumentDeclaration $
-          InR $
-            InL $
-              DeclarationOptions clientInitiatedProgress
-    , _signatureHelpProvider = signatureHelpProvider
-    , _definitionProvider =
-        supported' SMethod_TextDocumentDefinition $
-          InR $
-            DefinitionOptions clientInitiatedProgress
-    , _typeDefinitionProvider =
-        supported' SMethod_TextDocumentTypeDefinition $
-          InR $
-            InL $
-              TypeDefinitionOptions clientInitiatedProgress
-    , _implementationProvider =
-        supported' SMethod_TextDocumentImplementation $
-          InR $
-            InL $
-              ImplementationOptions clientInitiatedProgress
-    , _referencesProvider =
-        supported' SMethod_TextDocumentReferences $
-          InR $
-            ReferenceOptions clientInitiatedProgress
-    , _documentHighlightProvider =
-        supported' SMethod_TextDocumentDocumentHighlight $
-          InR $
-            DocumentHighlightOptions clientInitiatedProgress
-    , _documentSymbolProvider =
-        supported' SMethod_TextDocumentDocumentSymbol $
-          InR $
-            DocumentSymbolOptions clientInitiatedProgress Nothing
-    , _codeActionProvider = codeActionProvider
-    , _codeLensProvider =
-        supported' SMethod_TextDocumentCodeLens $
-          CodeLensOptions clientInitiatedProgress (supported SMethod_CodeLensResolve)
-    , _documentFormattingProvider =
-        supported' SMethod_TextDocumentFormatting $
-          InR $
-            DocumentFormattingOptions clientInitiatedProgress
-    , _documentRangeFormattingProvider =
-        supported' SMethod_TextDocumentRangeFormatting $
-          InR $
-            DocumentRangeFormattingOptions clientInitiatedProgress
-    , _documentOnTypeFormattingProvider = documentOnTypeFormattingProvider
-    , _renameProvider =
-        supported' SMethod_TextDocumentRename $
-          InR $
-            RenameOptions clientInitiatedProgress (supported SMethod_TextDocumentPrepareRename)
-    , _documentLinkProvider =
-        supported' SMethod_TextDocumentDocumentLink $
-          DocumentLinkOptions clientInitiatedProgress (supported SMethod_DocumentLinkResolve)
-    , _colorProvider =
-        supported' SMethod_TextDocumentDocumentColor $
-          InR $
-            InL $
-              DocumentColorOptions clientInitiatedProgress
-    , _foldingRangeProvider =
-        supported' SMethod_TextDocumentFoldingRange $
-          InR $
-            InL $
-              FoldingRangeOptions clientInitiatedProgress
-    , _executeCommandProvider = executeCommandProvider
-    , _selectionRangeProvider =
-        supported' SMethod_TextDocumentSelectionRange $
-          InR $
-            InL $
-              SelectionRangeOptions clientInitiatedProgress
-    , _callHierarchyProvider =
-        supported' SMethod_TextDocumentPrepareCallHierarchy $
-          InR $
-            InL $
-              CallHierarchyOptions clientInitiatedProgress
+    { _textDocumentSync = Nothing
+    , _hoverProvider = Nothing
+    , _completionProvider = Nothing
+    , _inlayHintProvider = Nothing
+    , _declarationProvider = Nothing
+    , _signatureHelpProvider = Nothing
+    , _definitionProvider = Nothing
+    , _typeDefinitionProvider = Nothing
+    , _implementationProvider = Nothing
+    , _referencesProvider = Nothing
+    , _documentHighlightProvider = Nothing
+    , _documentSymbolProvider = Nothing
+    , _codeActionProvider = Nothing
+    , _codeLensProvider = Nothing
+    , _documentFormattingProvider = Nothing
+    , _documentRangeFormattingProvider = Nothing
+    , _documentOnTypeFormattingProvider = Nothing
+    , _renameProvider = Nothing
+    , _documentLinkProvider = Nothing
+    , _colorProvider = Nothing
+    , _foldingRangeProvider = Nothing
+    , _executeCommandProvider = Nothing
+    , _selectionRangeProvider = Nothing
+    , _callHierarchyProvider = Nothing
     , _semanticTokensProvider = semanticTokensProvider
-    , _workspaceSymbolProvider =
-        supported' SMethod_WorkspaceSymbol $
-          InR $
-            WorkspaceSymbolOptions clientInitiatedProgress (supported SMethod_WorkspaceSymbolResolve)
+    , _workspaceSymbolProvider = Nothing
     , _workspace = Just workspace
     , _experimental = Nothing :: Maybe Value
     , -- The only encoding the VFS supports is the legacy UTF16 option at the moment
       _positionEncoding = Just PositionEncodingKind_UTF16
-    , _linkedEditingRangeProvider =
-        supported' SMethod_TextDocumentLinkedEditingRange $
-          InR $
-            InL $
-              LinkedEditingRangeOptions clientInitiatedProgress
-    , _monikerProvider =
-        supported' SMethod_TextDocumentMoniker $
-          InR $
-            InL $
-              MonikerOptions clientInitiatedProgress
-    , _typeHierarchyProvider =
-        supported' SMethod_TextDocumentPrepareTypeHierarchy $
-          InR $
-            InL $
-              TypeHierarchyOptions clientInitiatedProgress
-    , _inlineValueProvider =
-        supported' SMethod_TextDocumentInlineValue $
-          InR $
-            InL $
-              InlineValueOptions clientInitiatedProgress
-    , _diagnosticProvider = diagnosticProvider
+    , _linkedEditingRangeProvider = Nothing
+    , _monikerProvider = Nothing
+    , _typeHierarchyProvider = Nothing
+    , _inlineValueProvider = Nothing
+    , _diagnosticProvider = Nothing
     , -- TODO: super unclear what to do about notebooks in general
       _notebookDocumentSync = Nothing
     }
  where
-  clientInitiatedProgress = Just (optSupportClientInitiatedProgress o)
-
-  supported' m b
-    | supported_b m = Just b
-    | otherwise = Nothing
-
-  supported :: forall m. SClientMethod m -> Maybe Bool
-  supported = Just . supported_b
-
-  supported_b :: forall m. SClientMethod m -> Bool
-  supported_b m = case splitClientMethod m of
-    IsClientNot -> SMethodMap.member m $ notHandlers h
-    IsClientReq -> SMethodMap.member m $ reqHandlers h
-    IsClientEither -> error "capabilities depend on custom method"
-
-  singleton :: a -> [a]
-  singleton x = [x]
-
-  completionProvider =
-    supported' SMethod_TextDocumentCompletion $
-      CompletionOptions
-        { _triggerCharacters = map T.singleton <$> optCompletionTriggerCharacters o
-        , _allCommitCharacters = map T.singleton <$> optCompletionAllCommitCharacters o
-        , _resolveProvider = supported SMethod_CompletionItemResolve
-        , _completionItem = Nothing
-        , _workDoneProgress = clientInitiatedProgress
-        }
-
-  inlayProvider =
-    supported' SMethod_TextDocumentInlayHint $
-      InR $
-        InL
-          InlayHintOptions
-            { _workDoneProgress = clientInitiatedProgress
-            , _resolveProvider = supported SMethod_InlayHintResolve
-            }
-
-  codeActionProvider =
-    supported' SMethod_TextDocumentCodeAction $
-      InR $
-        CodeActionOptions
-          { _workDoneProgress = clientInitiatedProgress
-          , _codeActionKinds = optCodeActionKinds o
-          , _resolveProvider = supported SMethod_CodeActionResolve
-          }
-
-  signatureHelpProvider =
-    supported' SMethod_TextDocumentSignatureHelp $
-      SignatureHelpOptions
-        clientInitiatedProgress
-        (map T.singleton <$> optSignatureHelpTriggerCharacters o)
-        (map T.singleton <$> optSignatureHelpRetriggerCharacters o)
-
-  documentOnTypeFormattingProvider
-    | supported_b SMethod_TextDocumentOnTypeFormatting
-    , Just (first :| rest) <- optDocumentOnTypeFormattingTriggerCharacters o =
-        Just $
-          DocumentOnTypeFormattingOptions (T.pack [first]) (Just (map (T.pack . singleton) rest))
-    | supported_b SMethod_TextDocumentOnTypeFormatting
-    , Nothing <- optDocumentOnTypeFormattingTriggerCharacters o =
-        error "documentOnTypeFormattingTriggerCharacters needs to be set if a documentOnTypeFormattingHandler is set"
-    | otherwise = Nothing
-
-  executeCommandProvider =
-    supported' SMethod_WorkspaceExecuteCommand $
-      case optExecuteCommandCommands o of
-        Just cmds -> ExecuteCommandOptions clientInitiatedProgress cmds
-        Nothing -> error "executeCommandCommands needs to be set if a executeCommandHandler is set"
+  clientInitiatedProgress = Just False
 
   -- Always provide the default legend
   -- TODO: allow user-provided legend via 'Options', or at least user-provided types
   semanticTokensProvider =
     Just $
       InL $
-        SemanticTokensOptions clientInitiatedProgress defaultSemanticTokensLegend semanticTokenRangeProvider semanticTokenFullProvider
-  semanticTokenRangeProvider
-    | supported_b SMethod_TextDocumentSemanticTokensRange = Just $ InL True
-    | otherwise = Nothing
-  semanticTokenFullProvider
-    | supported_b SMethod_TextDocumentSemanticTokensFull = Just $ InR $ SemanticTokensFullDelta{_delta = supported SMethod_TextDocumentSemanticTokensFullDelta}
-    | otherwise = Nothing
-
-  sync = case optTextDocumentSync o of
-    Just x -> Just (InL x)
-    Nothing -> Nothing
+        SemanticTokensOptions
+          clientInitiatedProgress
+          defaultSemanticTokensLegend
+          semanticTokenRangeProvider
+          semanticTokenFullProvider
+  semanticTokenRangeProvider = Nothing
+  semanticTokenFullProvider = Nothing
 
   workspace = WorkspaceOptions{_workspaceFolders = workspaceFolder, _fileOperations = Just fileOperations}
 
